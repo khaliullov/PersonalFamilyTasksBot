@@ -38,10 +38,12 @@ services:
       - DB_TYPE=postgres
       - ASR_DEVICE=cpu
       - IN_DOCKER=1
+      - WEB_PORT=8080
+      - TRELLO_WEBHOOK_PORT=8080
     extra_hosts:
       - "host.docker.internal:host-gateway"
     ports:
-      - "${TRELLO_WEBHOOK_PORT:-8080}:8080"
+      - "${WEB_PORT:-${TRELLO_WEBHOOK_PORT:-8080}}:8080"
     volumes:
       - ./voice_audio:/app/voice_audio
       - ./tasks.db:/app/tasks.db:ro

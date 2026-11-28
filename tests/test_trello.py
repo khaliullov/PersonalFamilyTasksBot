@@ -888,3 +888,72 @@ async def test_trello_polling_imports_new_cards():
     assert len(new_cards) == 2
     assert [c["id"] for c in new_cards] == ["new_card_1", "new_card_2"]
     assert len(created_cards) == 2
+
+
+@pytest.mark.asyncio
+async def test_webhook_registration_resolves_shortlink_from_board_lists():
+    """Проверяет, что при коротком TRELLO_BOARD_ID (shortLink) вебхук регистрируется с полным 24-hex idBoard."""
+    full_board_id = "6ae291041a5d753092d1e100"
+    mock_client = AsyncMock(spec=TrelloClient)
+    mock_client.get_board_lists.return_value = [
+        {"id": "list_inbox", "name": "Inbox", "idBoard": full_board_id},
+        {"id": "list_done", "name": "Завершено", "idBoard": full_board_id},
+    ]
+    mock_client.list_webhooks.return_value = []
+    mock_client.register_webhook.return_value = {
+        "id": "wh_1",
+        "idModel": full_board_id,
+        "callbackURL": "https://example.com/pftb/trello/webhook",
+    }
+
+    service = TrelloSyncService(
+        api_key="key",
+        token="token",
+        board_id="H4qs9W4K",
+        webhook_callback_url="https://example.com/pftb/trello/webhook",
+        client=mock_client,
+    )
+
+    assert await service.resolve_board_lists() is True
+    assert service.resolved_board_id == full_board_id
+
+    await service._setup_trello_webhook_if_configured()
+
+    mock_client.register_webhook.assert_awaited_once_with(
+        callback_url="https://example.com/pftb/trello/webhook",
+        id_model=full_board_id,
+        description="PersonalFamilyTasksBot sync",
+    )
+
+
+@pytest.mark.asyncio
+async def test_webhook_registration_resolves_shortlink_via_get_board_and_skips_existing():
+    """Проверяет fallback на GET /boards/{shortLink} и распознавание уже зарегистрированного вебхука."""
+    full_board_id = "6ae291041a5d753092d1e100"
+    mock_client = AsyncMock(spec=TrelloClient)
+    mock_client.get_board.return_value = {
+        "id": full_board_id,
+        "name": "Family Tasks",
+        "shortLink": "H4qs9W4K",
+    }
+    mock_client.list_webhooks.return_value = [
+        {
+            "id": "wh_existing",
+            "idModel": full_board_id,
+            "callbackURL": "https://example.com/pftb/trello/webhook",
+            "active": True,
+        }
+    ]
+
+    service = TrelloSyncService(
+        api_key="key",
+        token="token",
+        board_id="H4qs9W4K",
+        webhook_callback_url="https://example.com/pftb/trello/webhook",
+        client=mock_client,
+    )
+
+    await service._setup_trello_webhook_if_configured()
+
+    mock_client.get_board.assert_awaited_once_with("H4qs9W4K")
+    mock_client.register_webhook.assert_not_awaited()

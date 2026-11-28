@@ -73,6 +73,9 @@ class TrelloSyncService:
 
         self.client = client or TrelloClient(api_key=self.api_key, token=self.token)
 
+        self.resolved_board_id: Optional[str] = (
+            self.board_id if self._is_full_object_id(self.board_id) else None
+        )
         self.inbox_list_id: Optional[str] = None
         self.inbox_list_name: Optional[str] = None
         self.done_list_ids: Set[str] = set()
@@ -106,6 +109,45 @@ class TrelloSyncService:
             and self.board_id
         )
 
+    @staticmethod
+    def _is_full_object_id(value: Optional[str]) -> bool:
+        """Проверяет, является ли строка полным 24-символьным hex ObjectId Trello."""
+        if not value or len(value) != 24:
+            return False
+        try:
+            int(value, 16)
+            return True
+        except ValueError:
+            return False
+
+    async def resolve_full_board_id(self) -> str:
+        """
+        Возвращает полный 24-символьный ID доски Trello (idModel), необходимый
+        для регистрации вебхуков. Если в TRELLO_BOARD_ID указан shortLink (8 символов),
+        получает полный id через API Trello.
+        """
+        if self.resolved_board_id and self._is_full_object_id(self.resolved_board_id):
+            return self.resolved_board_id
+
+        if self._is_full_object_id(self.board_id):
+            self.resolved_board_id = self.board_id
+            return self.board_id
+
+        if hasattr(self.client, "get_board"):
+            board_info = await self.client.get_board(self.board_id)
+            if isinstance(board_info, dict):
+                full_id = board_info.get("id")
+                if isinstance(full_id, str) and self._is_full_object_id(full_id):
+                    self.resolved_board_id = full_id
+                    logger.info(
+                        "Определен полный ID доски Trello через /boards/%s: %s",
+                        self.board_id,
+                        full_id,
+                    )
+                    return full_id
+
+        return self.board_id
+
     async def resolve_board_lists(self) -> bool:
         """
         Запрашивает все открытые колонки на доске Trello и находит:
@@ -121,6 +163,15 @@ class TrelloSyncService:
         if not lists:
             logger.error("Не удалось получить колонки с доски Trello (список пуст или ошибка API).")
             return False
+
+        # Сохраняем полный 24-символьный ID доски, если он присутствует в ответе API
+        for lst in lists:
+            id_board = lst.get("idBoard")
+            if isinstance(id_board, str) and self._is_full_object_id(id_board):
+                if self.resolved_board_id != id_board:
+                    self.resolved_board_id = id_board
+                    logger.info("Определен полный ID доски Trello: %s (из '%s')", id_board, self.board_id)
+                break
 
         list_summary = ", ".join(f"'{lst.get('name')}'" for lst in lists)
         logger.info("Доступные колонки на доске Trello: [%s]", list_summary)
@@ -580,13 +631,14 @@ class TrelloSyncService:
             self.webhook_callback_url,
         )
 
+        target_board_id = await self.resolve_full_board_id()
         existing_hooks = await self.client.list_webhooks()
         normalized_target = self.webhook_callback_url.rstrip("/")
 
         for hook in existing_hooks:
             hook_url = hook.get("callbackURL", "").rstrip("/")
             hook_model = hook.get("idModel")
-            if hook_url == normalized_target and hook_model == self.board_id:
+            if hook_url == normalized_target and hook_model in (target_board_id, self.board_id):
                 logger.info(
                     "Вебхук Trello уже зарегистрирован (ID %s, активен=%s)",
                     hook.get("id"),
@@ -597,7 +649,7 @@ class TrelloSyncService:
         # Если не найден — регистрируем
         res = await self.client.register_webhook(
             callback_url=self.webhook_callback_url,
-            id_model=self.board_id,
+            id_model=target_board_id,
             description="PersonalFamilyTasksBot sync",
         )
         if res:

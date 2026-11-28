@@ -47,6 +47,27 @@ class TrelloClient:
                     params[k] = v
         return params
 
+    async def get_board(self, board_id: str) -> Optional[Dict[str, Any]]:
+        """
+        Получает базовую информацию о доске Trello (включая полный 24-символьный id).
+        Полезно, когда в конфигурации указан короткий shortLink (например, 'H4qs9W4K').
+        """
+        url = f"{self.base_url}/boards/{board_id}"
+        params = self._auth_params({"fields": "id,name,shortLink"})
+        session = await self._get_session()
+
+        try:
+            async with session.get(url, params=params) as resp:
+                if resp.status != 200:
+                    text = await resp.text()
+                    logger.error("Ошибка при получении информации о доске %s: HTTP %d: %s", board_id, resp.status, text)
+                    return None
+                data = await resp.json()
+                return data if isinstance(data, dict) else None
+        except Exception as e:
+            logger.error("Сетевая ошибка при запросе информации о доске %s: %s", board_id, e)
+            return None
+
     async def get_board_lists(self, board_id: str) -> List[Dict[str, Any]]:
         """
         Получает список открытых колонок (lists) на доске Trello.
