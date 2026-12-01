@@ -2,9 +2,15 @@ import os
 from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 
+from aiogram.types import ReplyParameters
+
 from tests.conftest import make_message
 from voice.db import get_voice_message
-from voice.processor import edit_voice_message_caption, process_voice_message
+from voice.processor import (
+    edit_voice_message_caption,
+    process_voice_message,
+    reply_voice_message_summary,
+)
 
 
 @pytest.mark.asyncio
@@ -283,3 +289,164 @@ async def test_process_voice_message_idempotency_skip(initialized_db, mock_bot):
             db_path=initialized_db,
         )
         assert save_count == 1
+
+
+@pytest.mark.asyncio
+async def test_process_voice_message_edit_caption_fallback_to_reply(initialized_db, mock_bot):
+    """
+    When VOICE_SUMMARY_MODE == 'edit_caption' and edit_message_caption fails,
+    process_voice_message automatically replies to the wife's voice message
+    with 'резюмируем:' and the summary.
+    """
+    chat_id = 777
+    msg_id = 888
+    msg = make_message(
+        message_id=msg_id,
+        chat_id=chat_id,
+        is_voice=True,
+        business_connection_id="biz_conn_reply",
+    )
+    mock_bot.edit_message_caption.side_effect = RuntimeError(
+        "Bad Request: message can't be edited"
+    )
+
+    fake_transcript = "Забери посылку до шести вечера"
+    fake_summary = {
+        "summary": "Жена просит забрать посылку до 18:00.",
+        "category": "household",
+        "key_points": ["Забрать посылку до 18:00"],
+    }
+
+    with patch("voice.processor.VOICE_SUMMARY_MODE", "edit_caption"), \
+         patch("voice.processor.transcribe_voice", new=AsyncMock(return_value=fake_transcript)), \
+         patch("voice.processor.generate_voice_summary", new=AsyncMock(return_value=fake_summary)):
+
+        await process_voice_message(
+            message=msg,
+            bot=mock_bot,
+            save_chat_message_fn=AsyncMock(),
+            reset_debounce_fn=MagicMock(),
+            db_path=initialized_db,
+        )
+
+    mock_bot.edit_message_caption.assert_called_once()
+    mock_bot.send_message.assert_called_once()
+    send_kwargs = mock_bot.send_message.call_args.kwargs
+    assert send_kwargs["chat_id"] == chat_id
+    assert send_kwargs["business_connection_id"] == "biz_conn_reply"
+    assert send_kwargs["reply_parameters"] == ReplyParameters(message_id=msg_id)
+    assert send_kwargs["parse_mode"] == "HTML"
+    assert "резюмируем:" in send_kwargs["text"]
+    assert "Жена просит забрать посылку до 18:00." in send_kwargs["text"]
+    assert "• Забрать посылку до 18:00" in send_kwargs["text"]
+
+
+@pytest.mark.asyncio
+async def test_process_voice_message_edit_caption_success_no_reply(initialized_db, mock_bot):
+    """
+    When VOICE_SUMMARY_MODE == 'edit_caption' and edit_message_caption succeeds,
+    no duplicate reply message is sent.
+    """
+    msg = make_message(message_id=889, chat_id=777, is_voice=True)
+    fake_summary = {
+        "summary": "Всё хорошо.",
+        "category": "other",
+        "key_points": [],
+    }
+
+    with patch("voice.processor.VOICE_SUMMARY_MODE", "edit_caption"), \
+         patch("voice.processor.transcribe_voice", new=AsyncMock(return_value="Всё хорошо")), \
+         patch("voice.processor.generate_voice_summary", new=AsyncMock(return_value=fake_summary)):
+
+        await process_voice_message(
+            message=msg,
+            bot=mock_bot,
+            save_chat_message_fn=AsyncMock(),
+            reset_debounce_fn=MagicMock(),
+            db_path=initialized_db,
+        )
+
+    mock_bot.edit_message_caption.assert_called_once()
+    mock_bot.send_message.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_process_voice_message_reply_mode_direct(initialized_db, mock_bot):
+    """
+    When VOICE_SUMMARY_MODE == 'reply', process_voice_message replies directly
+    without calling edit_message_caption.
+    """
+    msg = make_message(
+        message_id=890,
+        chat_id=777,
+        is_voice=True,
+        business_connection_id="biz_conn_direct",
+    )
+    fake_summary = {
+        "summary": "Нужно купить лекарства.",
+        "category": "health",
+        "key_points": ["Купить лекарства"],
+    }
+
+    with patch("voice.processor.VOICE_SUMMARY_MODE", "reply"), \
+         patch("voice.processor.transcribe_voice", new=AsyncMock(return_value="Купи лекарства")), \
+         patch("voice.processor.generate_voice_summary", new=AsyncMock(return_value=fake_summary)):
+
+        await process_voice_message(
+            message=msg,
+            bot=mock_bot,
+            save_chat_message_fn=AsyncMock(),
+            reset_debounce_fn=MagicMock(),
+            db_path=initialized_db,
+        )
+
+    mock_bot.edit_message_caption.assert_not_called()
+    mock_bot.send_message.assert_called_once()
+    send_kwargs = mock_bot.send_message.call_args.kwargs
+    assert send_kwargs["reply_parameters"] == ReplyParameters(message_id=890)
+    assert "резюмируем:" in send_kwargs["text"]
+
+
+@pytest.mark.asyncio
+async def test_process_voice_message_db_only_no_edit_no_reply(initialized_db, mock_bot):
+    """
+    When VOICE_SUMMARY_MODE == 'db_only', neither edit_message_caption nor send_message is called.
+    """
+    msg = make_message(message_id=891, chat_id=777, is_voice=True)
+    fake_summary = {
+        "summary": "Тест db_only.",
+        "category": "other",
+        "key_points": [],
+    }
+
+    with patch("voice.processor.VOICE_SUMMARY_MODE", "db_only"), \
+         patch("voice.processor.transcribe_voice", new=AsyncMock(return_value="Тест")), \
+         patch("voice.processor.generate_voice_summary", new=AsyncMock(return_value=fake_summary)):
+
+        await process_voice_message(
+            message=msg,
+            bot=mock_bot,
+            save_chat_message_fn=AsyncMock(),
+            reset_debounce_fn=MagicMock(),
+            db_path=initialized_db,
+        )
+
+    mock_bot.edit_message_caption.assert_not_called()
+    mock_bot.send_message.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_reply_voice_message_summary_failure_graceful(mock_bot):
+    """
+    reply_voice_message_summary handles send_message exceptions gracefully and returns False.
+    """
+    mock_bot.send_message.side_effect = RuntimeError("Forbidden: bot can't send messages")
+
+    success = await reply_voice_message_summary(
+        bot=mock_bot,
+        chat_id=100,
+        message_id=202,
+        business_connection_id="biz_conn_xyz",
+        summary_data={"summary": "Тест", "category": "other", "key_points": []},
+    )
+    assert success is False

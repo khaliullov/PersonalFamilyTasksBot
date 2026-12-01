@@ -202,17 +202,17 @@ async def generate_voice_summary(
         return None
 
 
-def format_summary_for_caption(summary_data: Dict[str, Any], max_len: int = 1024) -> str:
+def _format_summary_text(
+    summary_data: Dict[str, Any],
+    header: str,
+    max_len: int,
+) -> str:
     """
-    Форматирует структурированное резюме в красивый HTML-текст для Telegram caption.
-    Гарантирует, что итоговый размер не превысит лимит Telegram в 1024 символа.
+    Общий форматтер структурированного резюме в HTML-текст с гарантией лимита длины.
     """
-    category = summary_data.get("category", "other")
-    cat_title = CATEGORY_NAMES_RU.get(category, "Разное")
     summary_text = summary_data.get("summary", "").strip()
     key_points = summary_data.get("key_points", [])
 
-    header = f"📝 <b>Резюме [{html.escape(cat_title)}]:</b>"
     blocks = [header]
 
     if summary_text:
@@ -227,8 +227,7 @@ def format_summary_for_caption(summary_data: Dict[str, Any], max_len: int = 1024
     if len(result) <= max_len:
         return result
 
-    # Если превышает 1024 символа — сокращаем ключевые пункты или сам текст
-    # Сначала пробуем оставить только заголовок и summary_text
+    # Если превышает max_len — пробуем оставить только заголовок и summary_text
     compact_blocks = [header]
     if summary_text:
         compact_blocks.append(html.escape(summary_text))
@@ -243,3 +242,22 @@ def format_summary_for_caption(summary_data: Dict[str, Any], max_len: int = 1024
         short_summary = html.escape(summary_text[:available]) + "..."
         return f"{header}\n{short_summary}"
     return header[:max_len]
+
+
+def format_summary_for_caption(summary_data: Dict[str, Any], max_len: int = 1024) -> str:
+    """
+    Форматирует структурированное резюме в красивый HTML-текст для Telegram caption.
+    Гарантирует, что итоговый размер не превысит лимит Telegram в 1024 символа.
+    """
+    category = summary_data.get("category", "other")
+    cat_title = CATEGORY_NAMES_RU.get(category, "Разное")
+    header = f"📝 <b>Резюме [{html.escape(cat_title)}]:</b>"
+    return _format_summary_text(summary_data, header=header, max_len=max_len)
+
+
+def format_summary_for_reply(summary_data: Dict[str, Any], max_len: int = 4096) -> str:
+    """
+    Форматирует структурированное резюме для ответа (reply) на голосовое сообщение.
+    Гарантирует, что итоговый размер не превысит лимит текстового сообщения Telegram (4096 символов).
+    """
+    return _format_summary_text(summary_data, header="<b>резюмируем:</b>", max_len=max_len)

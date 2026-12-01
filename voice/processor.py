@@ -25,6 +25,7 @@ from voice.db import (
 )
 from voice.summary import (
     format_summary_for_caption,
+    format_summary_for_reply,
     generate_voice_summary,
 )
 
@@ -77,6 +78,41 @@ async def edit_voice_message_caption(
         logger.error(
             "Не удалось отредактировать подпись голосового сообщения #%d: %s (%s). "
             "Примечание: Telegram API запрещает редактировать входящие сообщения от других пользователей (собеседников) в Telegram Business — редактировать разрешено только сообщения, отправленные бизнес-аккаунтом или ботом.",
+            message_id,
+            type(e).__name__,
+            e,
+        )
+        return False
+
+
+async def reply_voice_message_summary(
+    bot: Bot,
+    chat_id: int,
+    message_id: int,
+    business_connection_id: Optional[str],
+    summary_data: Dict[str, Any],
+) -> bool:
+    """
+    Отправляет ответное сообщение (reply) на исходное голосовое сообщение с резюме.
+    Никогда не выбрасывает исключение наружу.
+    """
+    try:
+        reply_text = format_summary_for_reply(summary_data)
+        kwargs: Dict[str, Any] = {
+            "chat_id": chat_id,
+            "text": reply_text,
+            "parse_mode": "HTML",
+            "reply_parameters": types.ReplyParameters(message_id=message_id),
+        }
+        if business_connection_id:
+            kwargs["business_connection_id"] = business_connection_id
+
+        await bot.send_message(**kwargs)
+        logger.info("Ответное резюме для голосового сообщения #%d успешно отправлено (режим %s).", message_id, VOICE_SUMMARY_MODE)
+        return True
+    except Exception as e:
+        logger.error(
+            "Не удалось отправить ответное резюме на голосовое сообщение #%d: %s (%s).",
             message_id,
             type(e).__name__,
             e,
@@ -332,14 +368,35 @@ async def process_voice_message(
         summary_data.get("category", "other"),
     )
 
-    # 12. Опциональное редактирование подписи Telegram Business
+    # 12. Опциональное редактирование подписи Telegram Business с автоматическим fallback на reply
     if VOICE_SUMMARY_MODE == "edit_caption":
         logger.info("Попытка редактирования подписи голосового сообщения #%d в Telegram Business...", message_id)
-        await edit_voice_message_caption(
+        edited = await edit_voice_message_caption(
             bot=bot,
             chat_id=chat_id,
             message_id=message_id,
             business_connection_id=message.business_connection_id,
             existing_caption=message.caption,
+            summary_data=summary_data,
+        )
+        if not edited:
+            logger.info(
+                "Редактирование подписи голосового сообщения #%d не удалось; отправляем ответное сообщение с резюме...",
+                message_id,
+            )
+            await reply_voice_message_summary(
+                bot=bot,
+                chat_id=chat_id,
+                message_id=message_id,
+                business_connection_id=message.business_connection_id,
+                summary_data=summary_data,
+            )
+    elif VOICE_SUMMARY_MODE == "reply":
+        logger.info("Отправка ответного сообщения с резюме на голосовое сообщение #%d...", message_id)
+        await reply_voice_message_summary(
+            bot=bot,
+            chat_id=chat_id,
+            message_id=message_id,
+            business_connection_id=message.business_connection_id,
             summary_data=summary_data,
         )

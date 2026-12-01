@@ -1589,6 +1589,10 @@ async def handle_husband_business_message(message: types.Message) -> None:
     Перехватывает реплики мужа в Business-чате с женой.
     Сохраняет их в историю для полноты контекста, но НЕ запускает создание задач.
     """
+    if getattr(message, "sender_business_bot", None) is not None:
+        logger.debug("Игнорируем исходящее сообщение, отправленное ботом в Business-чате (#%d).", message.message_id)
+        return
+
     text = message.text or message.caption
     if not text:
         return

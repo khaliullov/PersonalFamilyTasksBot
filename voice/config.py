@@ -48,9 +48,12 @@ ASR_MAX_FILE_SIZE_MB: int = int(os.getenv("ASR_MAX_FILE_SIZE_MB", "30"))
 # VOICE SUMMARY & STORAGE CONFIGURATION
 # ==============================================================================
 
-# Summary display mode: 'db_only' (store in SQLite only) or 'edit_caption' (append to original voice message caption)
+# Summary display mode:
+# - 'db_only': store in SQLite only
+# - 'edit_caption': append to original voice message caption (with automatic reply fallback if editing fails)
+# - 'reply': reply directly to the voice message with the summary
 VOICE_SUMMARY_MODE: str = os.getenv("VOICE_SUMMARY_MODE", "db_only").strip().lower()
-ALLOWED_SUMMARY_MODES: Set[str] = {"db_only", "edit_caption"}
+ALLOWED_SUMMARY_MODES: Set[str] = {"db_only", "edit_caption", "reply"}
 if VOICE_SUMMARY_MODE not in ALLOWED_SUMMARY_MODES:
     VOICE_SUMMARY_MODE = "db_only"
 

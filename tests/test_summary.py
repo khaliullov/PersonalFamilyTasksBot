@@ -7,6 +7,7 @@ from voice.summary import (
     build_voice_summary_prompt,
     extract_and_parse_summary_json,
     format_summary_for_caption,
+    format_summary_for_reply,
     generate_voice_summary,
 )
 
@@ -149,3 +150,18 @@ def test_format_summary_for_caption_exceeding_limit():
     caption = format_summary_for_caption(data, max_len=100)
     assert len(caption) <= 100
     assert "..." in caption
+
+
+def test_format_summary_for_reply_includes_prefix_and_escapes_html():
+    data = {
+        "summary": "Купить <молоко> & хлеб к ужину.",
+        "category": "shopping",
+        "key_points": ["Молоко 3.2%", "Хлеб & батон"],
+    }
+    reply_text = format_summary_for_reply(data)
+    assert reply_text.startswith("<b>резюмируем:</b>")
+    assert "резюмируем:" in reply_text
+    assert "Купить &lt;молоко&gt; &amp; хлеб к ужину." in reply_text
+    assert "• Молоко 3.2%" in reply_text
+    assert "• Хлеб &amp; батон" in reply_text
+    assert len(reply_text) <= 4096

@@ -249,3 +249,30 @@ async def test_apscheduler_reminders_continue_working(initialized_db, mock_bot):
     test_scheduler2 = AsyncIOScheduler()
     await bot_module.restore_scheduled_jobs(mock_bot, test_scheduler2, db_path=initialized_db)
     assert test_scheduler2.get_job(f"task_reminder_{task2_id}") is not None
+
+
+@pytest.mark.asyncio
+async def test_husband_business_message_ignores_bot_echo(initialized_db):
+    """
+    Outgoing business messages sent by the bot itself (with sender_business_bot set)
+    must not be recorded into chat_history as husband messages.
+    """
+    from aiogram.types import Chat, Message, User
+
+    bot_user = User(id=111222333, is_bot=True, first_name="TasksBot")
+    husband_user = User(id=bot_module.MY_ID, is_bot=False, first_name="Husband")
+    echo_msg = Message(
+        message_id=901,
+        date=datetime.now(),
+        chat=Chat(id=bot_module.WIFE_ID, type="private"),
+        from_user=husband_user,
+        text="резюмируем:\nНужно купить молоко.",
+        business_connection_id="biz_conn_1",
+        sender_business_bot=bot_user,
+    )
+
+    with patch.object(bot_module, "DB_PATH", initialized_db):
+        await bot_module.handle_husband_business_message(echo_msg)
+
+    history = await bot_module.get_recent_chat_history(limit=5, db_path=initialized_db)
+    assert len(history) == 0
