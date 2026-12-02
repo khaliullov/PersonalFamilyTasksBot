@@ -965,3 +965,256 @@ async def test_on_startup_succeeds_when_caldav_ok(initialized_db):
 
         await bot_module.on_startup(mock_bot)
         mock_cal_service.check_connection.assert_called_once()
+
+
+@pytest.mark.asyncio
+async def test_calendar_sync_service_update_event_by_url_and_uid():
+    """Проверяет обновление события в CalDAV через event_by_url и fallback на get_event_by_uid."""
+    import icalendar
+
+    service = CalendarSyncService(
+        url="https://caldav.icloud.com/",
+        username="user@icloud.com",
+        password="secret-password",
+        calendar_name="Personal",
+        enabled=True,
+    )
+
+    old_ics = service._build_ical_event(
+        title="Старое событие",
+        start_dt=tz_utils.get_now() + timedelta(days=1),
+        end_dt=tz_utils.get_now() + timedelta(days=1, hours=1),
+        location="Старое место",
+        description="Старое описание",
+        event_uid="uid-upd-1",
+    )
+    cal_obj = icalendar.Calendar.from_ical(old_ics)
+    vevent = next(c for c in cal_obj.walk("VEVENT"))
+
+    mock_event = MagicMock()
+    mock_event.url = "https://caldav.icloud.com/events/uid-upd-1.ics"
+    mock_event.icalendar_component = vevent
+
+    mock_cal = MagicMock()
+    mock_cal.name = "Personal"
+    mock_cal.event_by_url.return_value = mock_event
+
+    mock_principal = MagicMock()
+    mock_principal.calendars.return_value = [mock_cal]
+
+    mock_dav_client = MagicMock()
+    mock_dav_client.principal.return_value = mock_principal
+
+    new_start = tz_utils.get_now() + timedelta(days=3)
+    with patch("caldav.DAVClient", return_value=mock_dav_client):
+        res = await service.update_event(
+            event_uid="uid-upd-1",
+            event_url="https://caldav.icloud.com/events/uid-upd-1.ics",
+            title="Обновленное событие",
+            start_dt=new_start,
+            location="Новое место",
+            description="Старое\n\n➕ <b>Дополнено:</b>\nУточнение",
+            meeting_url="https://zoom.us/j/999",
+            contact_info="+79990001122",
+        )
+
+    assert res == {
+        "uid": "uid-upd-1",
+        "url": "https://caldav.icloud.com/events/uid-upd-1.ics",
+    }
+    mock_cal.event_by_url.assert_called_once_with("https://caldav.icloud.com/events/uid-upd-1.ics")
+    mock_event.save.assert_called_once()
+    assert str(vevent.get("UID")) == "uid-upd-1"
+    assert str(vevent.get("SUMMARY")) == "Обновленное событие"
+    assert str(vevent.get("LOCATION")) == "Новое место"
+    assert "<b>" not in str(vevent.get("DESCRIPTION"))
+    assert "Уточнение" in str(vevent.get("DESCRIPTION"))
+    assert str(vevent.get("URL")) == "https://zoom.us/j/999"
+
+    # Fallback на get_event_by_uid, если event_by_url не сработал
+    mock_cal.event_by_url.side_effect = RuntimeError("404 Not Found")
+    mock_cal.get_event_by_uid.return_value = mock_event
+    mock_event.save.reset_mock()
+
+    with patch("caldav.DAVClient", return_value=mock_dav_client):
+        res_uid = await service.update_event(
+            event_uid="uid-upd-1",
+            event_url="https://caldav.icloud.com/events/stale.ics",
+            title="Повторное обновление",
+            start_dt=new_start,
+        )
+
+    assert res_uid is not None
+    mock_cal.get_event_by_uid.assert_called_once_with("uid-upd-1")
+    mock_event.save.assert_called_once()
+    assert str(vevent.get("SUMMARY")) == "Повторное обновление"
+
+
+@pytest.mark.asyncio
+async def test_process_update_syncs_existing_calendar_event_and_trello(initialized_db):
+    """
+    Проверяет сценарий уточнения существующего события:
+    при action='update' обновляются SQLite, карточка Trello И событие в Apple Calendar.
+    """
+    task_id = await bot_module.create_task(
+        title="Встреча у врача",
+        description="Взять анализы",
+        deadline="2026-12-10 10:00:00",
+        category="calendar",
+        location="Поликлиника 1",
+        trello_card_id="trello_card_77",
+        trello_card_url="https://trello.com/c/77",
+        caldav_uid="cal_uid_77",
+        caldav_url="https://caldav.icloud.com/events/77.ics",
+        db_path=initialized_db,
+    )
+
+    mock_bot = AsyncMock()
+    mock_bot.send_message = AsyncMock()
+
+    mock_cal_service = AsyncMock(spec=CalendarSyncService)
+    mock_cal_service.is_enabled = True
+    mock_cal_service.update_event.return_value = {
+        "uid": "cal_uid_77",
+        "url": "https://caldav.icloud.com/events/77.ics",
+    }
+
+    mock_trello_service = AsyncMock()
+    mock_trello_service.is_enabled = True
+
+    analysis = {
+        "action": "update",
+        "is_task": True,
+        "category": "task",  # модель может вернуть дефолтный 'task' при уточнении
+        "task_id": task_id,
+        "task_title": "Встреча у врача Иванова",
+        "task_description": "Кабинет 204",
+        "has_deadline": False,
+        "deadline_timestamp": None,
+        "location": "Поликлиника 1, корп. Б",
+        "meeting_url": None,
+        "contact_info": "+79991112233",
+    }
+
+    with patch.object(bot_module, "DB_PATH", initialized_db), \
+         patch.object(bot_module, "calendar_service", mock_cal_service), \
+         patch.object(bot_module, "trello_service", mock_trello_service), \
+         patch.object(bot_module, "vision_processor", None), \
+         patch("bot.analyze_context_with_ollama", new=AsyncMock(return_value=analysis)):
+
+        await bot_module.process_recent_context_with_ollama(bot=mock_bot, user_id=bot_module.WIFE_ID)
+
+    # 1. Проверим обновление в SQLite (категория calendar сохранена!)
+    updated = await bot_module.get_task_by_id(task_id, db_path=initialized_db)
+    assert updated["title"] == "Встреча у врача Иванова"
+    assert updated["category"] == "calendar"
+    assert updated["location"] == "Поликлиника 1, корп. Б"
+    assert updated["contact_info"] == "+79991112233"
+    assert updated["deadline"] == "2026-12-10 10:00:00"
+
+    # 2. Проверим обновление Trello и CalDAV
+    mock_trello_service.sync_task_updated.assert_called_once()
+    mock_cal_service.update_event.assert_called_once()
+    cal_kwargs = mock_cal_service.update_event.call_args.kwargs
+    assert cal_kwargs["event_uid"] == "cal_uid_77"
+    assert cal_kwargs["event_url"] == "https://caldav.icloud.com/events/77.ics"
+    assert cal_kwargs["title"] == "Встреча у врача Иванова"
+    assert cal_kwargs["location"] == "Поликлиника 1, корп. Б"
+    assert cal_kwargs["contact_info"] == "+79991112233"
+    assert cal_kwargs["start_dt"].hour == 10
+    assert "Кабинет 204" in cal_kwargs["description"]
+
+    # 3. Проверим уведомление мужу
+    mock_bot.send_message.assert_called_once()
+    sent_text = mock_bot.send_message.call_args.kwargs["text"]
+    assert "Обновлено в Apple Calendar" in sent_text
+
+
+@pytest.mark.asyncio
+async def test_process_update_creates_calendar_event_when_deadline_added(initialized_db):
+    """
+    Если событие было создано без дедлайна (без caldav_uid), а уточнение добавило время,
+    при action='update' создается событие в Apple Calendar и сохраняется caldav_uid.
+    """
+    task_id = await bot_module.create_task(
+        title="Поход к стоматологу",
+        category="calendar",
+        deadline=None,
+        db_path=initialized_db,
+    )
+
+    mock_bot = AsyncMock()
+    mock_bot.send_message = AsyncMock()
+
+    mock_cal_service = AsyncMock(spec=CalendarSyncService)
+    mock_cal_service.is_enabled = True
+    mock_cal_service.create_event.return_value = {
+        "uid": "cal_created_on_upd_88",
+        "url": "https://caldav.icloud.com/events/88.ics",
+    }
+
+    analysis = {
+        "action": "update",
+        "is_task": True,
+        "category": "calendar",
+        "task_id": task_id,
+        "task_title": "Поход к стоматологу",
+        "task_description": None,
+        "has_deadline": True,
+        "deadline_timestamp": "2026-12-12 15:30:00",
+        "location": "Дента",
+        "meeting_url": None,
+        "contact_info": None,
+    }
+
+    with patch.object(bot_module, "DB_PATH", initialized_db), \
+         patch.object(bot_module, "calendar_service", mock_cal_service), \
+         patch.object(bot_module, "trello_service", None), \
+         patch.object(bot_module, "vision_processor", None), \
+         patch("bot.analyze_context_with_ollama", new=AsyncMock(return_value=analysis)):
+
+        await bot_module.process_recent_context_with_ollama(bot=mock_bot, user_id=bot_module.WIFE_ID)
+
+    mock_cal_service.create_event.assert_called_once()
+    updated = await bot_module.get_task_by_id(task_id, db_path=initialized_db)
+    assert updated["caldav_uid"] == "cal_created_on_upd_88"
+    assert updated["caldav_url"] == "https://caldav.icloud.com/events/88.ics"
+    assert "Добавлено в Apple Calendar" in mock_bot.send_message.call_args.kwargs["text"]
+
+
+@pytest.mark.asyncio
+async def test_handle_trello_card_updated_syncs_caldav_event(initialized_db):
+    """Проверяет, что изменение карточки в Trello также обновляет связанное событие в CalDAV."""
+    task_id = await bot_module.create_task(
+        title="Старое событие",
+        description="Детали",
+        deadline="2026-12-15 10:00:00",
+        category="calendar",
+        location="Офис",
+        trello_card_id="trello_cal_sync_1",
+        caldav_uid="cal_sync_1",
+        caldav_url="https://caldav.icloud.com/events/cal_sync_1.ics",
+        db_path=initialized_db,
+    )
+
+    mock_cal_service = AsyncMock(spec=CalendarSyncService)
+    mock_cal_service.is_enabled = True
+    mock_cal_service.update_event.return_value = {
+        "uid": "cal_sync_1",
+        "url": "https://caldav.icloud.com/events/cal_sync_1.ics",
+    }
+
+    with patch.object(bot_module, "calendar_service", mock_cal_service):
+        await bot_module.handle_trello_card_updated(
+            card_id="trello_cal_sync_1",
+            card_title="Новое название из Trello",
+            card_due="2026-12-16T08:00:00Z",  # 12:00 UTC+4
+            db_path=initialized_db,
+        )
+
+    mock_cal_service.update_event.assert_called_once()
+    kw = mock_cal_service.update_event.call_args.kwargs
+    assert kw["event_uid"] == "cal_sync_1"
+    assert kw["title"] == "Новое название из Trello"
+    assert kw["start_dt"].hour == 12
+    assert kw["location"] == "Офис"

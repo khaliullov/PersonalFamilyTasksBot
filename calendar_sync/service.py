@@ -1,6 +1,7 @@
 import asyncio
 from datetime import datetime, timedelta
 import logging
+import re
 from typing import Any, Dict, Optional
 import uuid
 
@@ -166,6 +167,24 @@ class CalendarSyncService:
         """
         return await asyncio.to_thread(self._sync_check_connection)
 
+    @staticmethod
+    def _build_event_description(
+        description: Optional[str] = None,
+        contact_info: Optional[str] = None,
+        meeting_url: Optional[str] = None,
+    ) -> str:
+        """Формирует текстовое описание события для поля DESCRIPTION в iCalendar."""
+        desc_parts = []
+        if description:
+            clean_desc = re.sub(r"</?b>", "", description).strip()
+            if clean_desc:
+                desc_parts.append(clean_desc)
+        if contact_info:
+            desc_parts.append(f"📞 Контакт: {contact_info}")
+        if meeting_url:
+            desc_parts.append(f"🔗 Ссылка для созвона: {meeting_url}")
+        return "\n".join(desc_parts)
+
     def _build_ical_event(
         self,
         title: str,
@@ -193,21 +212,31 @@ class CalendarSyncService:
         if location:
             event.add("location", location)
 
-        desc_parts = []
-        if description:
-            desc_parts.append(description)
-        if contact_info:
-            desc_parts.append(f"📞 Контакт: {contact_info}")
-        if meeting_url:
-            desc_parts.append(f"🔗 Ссылка для созвона: {meeting_url}")
-        if desc_parts:
-            event.add("description", "\n".join(desc_parts))
+        full_desc = self._build_event_description(description, contact_info, meeting_url)
+        if full_desc:
+            event.add("description", full_desc)
 
         if meeting_url:
             event.add("url", meeting_url)
 
         cal.add_component(event)
         return cal.to_ical().decode("utf-8")
+
+    def _find_target_calendar(self) -> Optional[Any]:
+        """Подключается к CalDAV и возвращает целевой календарь (или None, если календарей нет)."""
+        client = self._get_dav_client()
+        principal = client.principal()
+        calendars = principal.calendars()
+        if not calendars:
+            logger.error("В CalDAV не найдено ни одного календаря для учетной записи %s.", self.username)
+            return None
+
+        if self.calendar_name:
+            for c in calendars:
+                c_name = self._get_calendar_name(c)
+                if c_name.strip().lower() == self.calendar_name.lower():
+                    return c
+        return calendars[0]
 
     def _sync_create_event(
         self,
@@ -239,20 +268,9 @@ class CalendarSyncService:
         )
 
         try:
-            client = self._get_dav_client()
-            principal = client.principal()
-            calendars = principal.calendars()
-            if not calendars:
-                logger.error("В CalDAV не найдено ни одного календаря для учетной записи %s.", self.username)
+            target_cal = self._find_target_calendar()
+            if not target_cal:
                 return None
-
-            target_cal = calendars[0]
-            if self.calendar_name:
-                for c in calendars:
-                    c_name = self._get_calendar_name(c)
-                    if c_name.strip().lower() == self.calendar_name.lower():
-                        target_cal = c
-                        break
 
             saved_event = target_cal.save_event(ical_str)
             event_url = str(getattr(saved_event, "url", "") or "")
@@ -268,6 +286,103 @@ class CalendarSyncService:
             }
         except Exception as e:
             logger.error("Ошибка при сохранении события в CalDAV (%s): %s", self.url, e)
+            return None
+
+    def _sync_update_event(
+        self,
+        event_uid: str,
+        title: str,
+        start_dt: datetime,
+        end_dt: Optional[datetime] = None,
+        location: Optional[str] = None,
+        description: Optional[str] = None,
+        meeting_url: Optional[str] = None,
+        contact_info: Optional[str] = None,
+        event_url: Optional[str] = None,
+    ) -> Optional[Dict[str, str]]:
+        """Синхронный вызов CalDAV API для обновления существующего события по URL или UID."""
+        if not self.is_enabled or (not event_uid and not event_url):
+            return None
+
+        actual_start = ensure_tz(start_dt)
+        actual_end = ensure_tz(end_dt) if end_dt else (actual_start + timedelta(hours=1))
+
+        try:
+            target_cal = self._find_target_calendar()
+            if not target_cal:
+                return None
+
+            existing_event = None
+            if event_url:
+                try:
+                    existing_event = target_cal.event_by_url(event_url)
+                except Exception as url_err:
+                    logger.debug(
+                        "Не удалось получить событие CalDAV по URL '%s' (%s), пробуем по UID '%s'.",
+                        event_url,
+                        url_err,
+                        event_uid,
+                    )
+
+            if existing_event is None and event_uid:
+                try:
+                    existing_event = target_cal.get_event_by_uid(event_uid)
+                except Exception as uid_err:
+                    logger.warning(
+                        "Не удалось найти событие CalDAV по UID '%s' для обновления: %s",
+                        event_uid,
+                        uid_err,
+                    )
+                    return None
+
+            if existing_event is None:
+                return None
+
+            comp = getattr(existing_event, "icalendar_component", None)
+            if comp is not None:
+                for key in ("SUMMARY", "DTSTART", "DTEND", "LOCATION", "DESCRIPTION", "URL"):
+                    comp.pop(key, None)
+
+                comp.add("summary", title)
+                comp.add("dtstart", actual_start)
+                comp.add("dtend", actual_end)
+
+                if location:
+                    comp.add("location", location)
+
+                full_desc = self._build_event_description(description, contact_info, meeting_url)
+                if full_desc:
+                    comp.add("description", full_desc)
+
+                if meeting_url:
+                    comp.add("url", meeting_url)
+            else:
+                existing_event.data = self._build_ical_event(
+                    title=title,
+                    start_dt=actual_start,
+                    end_dt=actual_end,
+                    location=location,
+                    description=description,
+                    meeting_url=meeting_url,
+                    contact_info=contact_info,
+                    event_uid=event_uid,
+                )
+
+            existing_event.save()
+            updated_url = str(getattr(existing_event, "url", "") or event_url or "")
+            resolved_uid = event_uid or (str(comp.get("UID", "")) if comp is not None else "")
+            logger.info(
+                "✅ Событие '%s' успешно обновлено в Apple/CalDAV календаре: UID=%s URL=%s",
+                title,
+                resolved_uid,
+                updated_url,
+            )
+            return {
+                "uid": resolved_uid,
+                "url": updated_url,
+            }
+        except Exception as e:
+            logger.error("Ошибка при обновлении события '%s' в CalDAV (%s): %s", event_uid, self.url, e)
             return None
 
     async def create_event(
@@ -296,4 +411,36 @@ class CalendarSyncService:
             description=description,
             meeting_url=meeting_url,
             contact_info=contact_info,
+        )
+
+    async def update_event(
+        self,
+        event_uid: str,
+        title: str,
+        start_dt: datetime,
+        end_dt: Optional[datetime] = None,
+        location: Optional[str] = None,
+        description: Optional[str] = None,
+        meeting_url: Optional[str] = None,
+        contact_info: Optional[str] = None,
+        event_url: Optional[str] = None,
+    ) -> Optional[Dict[str, str]]:
+        """
+        Асинхронно обновляет существующее событие в CalDAV календаре, выполняя сетевые
+        запросы в отдельном потоке.
+        """
+        if not self.is_enabled or (not event_uid and not event_url):
+            return None
+
+        return await asyncio.to_thread(
+            self._sync_update_event,
+            event_uid=event_uid,
+            title=title,
+            start_dt=start_dt,
+            end_dt=end_dt,
+            location=location,
+            description=description,
+            meeting_url=meeting_url,
+            contact_info=contact_info,
+            event_url=event_url,
         )

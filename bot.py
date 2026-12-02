@@ -1068,16 +1068,79 @@ async def process_recent_context_with_ollama(bot: Bot, user_id: int) -> None:
         final_url = analysis.get("meeting_url") or existing_task.get("meeting_url")
         final_contact = analysis.get("contact_info") or existing_task.get("contact_info")
 
+        existing_category = existing_task.get("category") or "task"
+        analyzed_category = analysis.get("category")
+        if existing_task.get("caldav_uid") or existing_category == "calendar" or analyzed_category == "calendar":
+            final_category = "calendar"
+        else:
+            final_category = analyzed_category or existing_category
+
+        final_deadline_dt: Optional[datetime] = deadline_dt
+        if not final_deadline_dt and final_deadline:
+            final_deadline_dt = parse_deadline(final_deadline)
+
         await update_task(
             task_id=target_task_id,
             title=final_title,
             description=final_desc,
             deadline=final_deadline,
+            category=final_category,
             location=final_loc,
             meeting_url=final_url,
             contact_info=final_contact,
         )
         logger.info("Задача #%d успешно обновлена новыми данными.", target_task_id)
+
+        # Синхронизация изменений с Apple Calendar (CalDAV)
+        caldav_sync_result: Optional[Dict[str, str]] = None
+        caldav_attempted = False
+        existing_caldav_uid = existing_task.get("caldav_uid")
+        existing_caldav_url = existing_task.get("caldav_url")
+        if calendar_service and calendar_service.is_enabled and final_deadline_dt:
+            if existing_caldav_uid:
+                caldav_attempted = True
+                try:
+                    caldav_sync_result = await calendar_service.update_event(
+                        event_uid=existing_caldav_uid,
+                        event_url=existing_caldav_url,
+                        title=final_title,
+                        start_dt=final_deadline_dt,
+                        location=final_loc,
+                        description=final_desc,
+                        meeting_url=final_url,
+                        contact_info=final_contact,
+                    )
+                    if (
+                        caldav_sync_result
+                        and caldav_sync_result.get("url")
+                        and caldav_sync_result["url"] != existing_caldav_url
+                    ):
+                        await update_task_caldav_info(
+                            task_id=target_task_id,
+                            caldav_uid=caldav_sync_result["uid"],
+                            caldav_url=caldav_sync_result["url"],
+                        )
+                except Exception as e:
+                    logger.error("Ошибка обновления события #%d в CalDAV: %s", target_task_id, e)
+            elif final_category == "calendar":
+                caldav_attempted = True
+                try:
+                    caldav_sync_result = await calendar_service.create_event(
+                        title=final_title,
+                        start_dt=final_deadline_dt,
+                        location=final_loc,
+                        description=final_desc,
+                        meeting_url=final_url,
+                        contact_info=final_contact,
+                    )
+                    if caldav_sync_result:
+                        await update_task_caldav_info(
+                            task_id=target_task_id,
+                            caldav_uid=caldav_sync_result["uid"],
+                            caldav_url=caldav_sync_result.get("url", ""),
+                        )
+                except Exception as e:
+                    logger.error("Ошибка создания события #%d в CalDAV при обновлении: %s", target_task_id, e)
 
         # Синхронизация изменений в карточку Trello
         trello_update_desc = final_desc
@@ -1142,18 +1205,33 @@ async def process_recent_context_with_ollama(bot: Bot, user_id: int) -> None:
                     photo_upd_block += "\n⏳ <i>Фото сохранено и будет прикреплено к Trello позже.</i>"
 
         desc_block = f"\n🔗 <b>Обновленные детали / ссылки:</b>\n{html.escape(final_desc)}\n" if final_desc else ""
+        loc_block = f"\n📍 <b>Место:</b> {html.escape(final_loc)}" if final_loc else ""
+        phone_block = f"\n📞 <b>Контакт:</b> {html.escape(final_contact)}" if final_contact else ""
+        url_block = f"\n🌐 <b>Ссылка для созвона:</b> {html.escape(final_url)}" if final_url else ""
         dl_block = f"<code>{final_deadline}</code>" if final_deadline else "не указан"
+
+        in_cal = bool(existing_caldav_uid or caldav_sync_result)
+        cal_upd_block = ""
+        if caldav_attempted:
+            if existing_caldav_uid:
+                cal_upd_status = "✅ Обновлено в Apple Calendar" if caldav_sync_result else "⚠️ Не удалось обновить в CalDAV"
+            else:
+                cal_upd_status = "✅ Добавлено в Apple Calendar" if caldav_sync_result else "⚠️ Не удалось добавить в CalDAV"
+            cal_upd_block = f"\n📅 <b>Календарь:</b> {cal_upd_status}"
 
         notification_text = (
             f"✏️ <b>Задача #{target_task_id} обновлена!</b>\n\n"
             f"📌 <b>Суть:</b> {html.escape(final_title)}"
+            f"{loc_block}"
+            f"{phone_block}"
+            f"{url_block}"
             f"{desc_block}"
             f"{photo_upd_block}\n"
-            f"📅 <b>Дедлайн:</b> {dl_block}\n\n"
+            f"📅 <b>Дедлайн:</b> {dl_block}"
+            f"{cal_upd_block}\n\n"
             f"<i>Данные задачи актуализированы на основе новых сообщений.</i>"
         )
 
-        in_cal = bool(existing_task.get("caldav_uid"))
         has_dl = bool(final_deadline)
         try:
             await bot.send_message(
@@ -1276,6 +1354,24 @@ async def handle_trello_card_updated(
                 deadline_dt=deadline_dt,
                 deadline_str=deadline_str,
             )
+
+        # Если задача привязана к Apple Calendar — синхронизируем изменения из Trello в CalDAV
+        if task.get("caldav_uid") and calendar_service and calendar_service.is_enabled:
+            cal_dt = deadline_dt or (parse_deadline(deadline_str) if deadline_str else None)
+            if cal_dt:
+                try:
+                    await calendar_service.update_event(
+                        event_uid=task["caldav_uid"],
+                        event_url=task.get("caldav_url"),
+                        title=new_title,
+                        start_dt=cal_dt,
+                        location=task.get("location"),
+                        description=task.get("description"),
+                        meeting_url=task.get("meeting_url"),
+                        contact_info=task.get("contact_info"),
+                    )
+                except Exception as e:
+                    logger.error("Ошибка синхронизации обновленной карточки Trello #%s с CalDAV: %s", card_id, e)
 
 
 def _plural_tasks(n: int) -> str:
