@@ -37,7 +37,11 @@ if _SCRIPT_DIR:
 try:
     from dotenv import load_dotenv
 
-    load_dotenv()
+    _dotenv_candidate = os.path.join(_CWD, ".env")
+    if os.path.isfile(_dotenv_candidate):
+        load_dotenv(dotenv_path=_dotenv_candidate)
+    else:
+        load_dotenv(dotenv_path=os.path.join(_PROJECT_ROOT, ".env") if _SCRIPT_DIR else _dotenv_candidate)
 except ImportError:
     pass
 

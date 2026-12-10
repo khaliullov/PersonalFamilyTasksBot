@@ -76,18 +76,18 @@ define run_check_recognition
 	if [ -n "$(VERBOSE)" ]; then set -- "$$@" --verbose; fi; \
 	if [ "$(LOCAL)" != "1" ] && docker compose ps -q --status running bot 2>/dev/null | grep -q .; then \
 		echo "🐳 Контейнер 'bot' запущен — выполняю проверку внутри Docker..."; \
+		docker compose cp scripts/check_recognition.py bot:/tmp/_check_recognition.py && \
 		if [ -n "$(IMAGE)" ]; then \
 			docker compose cp "$(IMAGE)" bot:/tmp/_check_vision_input && \
 			set -- "$$@" --image /tmp/_check_vision_input; \
-		fi; \
+		fi && \
 		if [ -n "$(AUDIO)" ]; then \
 			docker compose cp "$(AUDIO)" bot:/tmp/_check_voice_input && \
 			set -- "$$@" --audio /tmp/_check_voice_input; \
-		fi; \
-		docker compose exec -T bot python - "$$@" < scripts/check_recognition.py; \
+		fi && \
+		docker compose exec -T bot python /tmp/_check_recognition.py "$$@"; \
 		rc=$$?; \
-		if [ -n "$(IMAGE)" ]; then docker compose exec -T bot rm -f /tmp/_check_vision_input 2>/dev/null || true; fi; \
-		if [ -n "$(AUDIO)" ]; then docker compose exec -T bot rm -f /tmp/_check_voice_input 2>/dev/null || true; fi; \
+		docker compose exec -T bot rm -f /tmp/_check_recognition.py /tmp/_check_vision_input /tmp/_check_voice_input 2>/dev/null || true; \
 		exit $$rc; \
 	else \
 		if [ -n "$(IMAGE)" ]; then set -- "$$@" --image "$(IMAGE)"; fi; \
