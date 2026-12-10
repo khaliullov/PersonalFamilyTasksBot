@@ -1,12 +1,14 @@
 """Typed exception hierarchy for the Vision subsystem with transient/permanent classification."""
 
+from typing import Optional
+
 
 class VisionError(Exception):
     """Base exception for all Vision subsystem errors."""
 
     transient: bool = False
 
-    def __init__(self, message: str, *, transient: bool | None = None) -> None:
+    def __init__(self, message: str, *, transient: Optional[bool] = None) -> None:
         super().__init__(message)
         if transient is not None:
             self.transient = transient
